@@ -1,5 +1,11 @@
-name: Relay CI
-on: [push, pull_request]
+name: Relay CI/CD
+on:
+  push:
+    branches: [develop, main, 'feature/**', 'fix/**']
+  pull_request:
+    branches: [develop, main]
+permissions:
+  contents: read
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -10,3 +16,50 @@ jobs:
           python-version: '3.11'
       - run: pip install -r requirements.txt
       - run: python -m pytest -q
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t relay:${{ github.sha }} .
+      - run: docker save relay:${{ github.sha }} | gzip > relay-image.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: relay-image
+          path: relay-image.tar.gz
+          retention-days: 7
+  deploy:
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main')
+    needs: build
+    runs-on: ubuntu-latest
+    environment: ${{ github.ref == 'refs/heads/main' && 'production' || 'development' }}
+    concurrency:
+      group: deploy-${{ github.ref_name }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: relay-image
+      - name: Load tested image
+        run: gunzip -c relay-image.tar.gz | docker load
+      - name: Deploy to isolated runner sandbox
+        run: |
+          docker run -d --name relay-mock --network host relay:${{ github.sha }} uvicorn mock_service:app --host 127.0.0.1 --port 8001
+          docker run -d --name relay-app --network host relay:${{ github.sha }}
+      - name: Verify end-to-end delivery
+        run: python scripts/smoke_test.py
+      - name: Collect service logs
+        if: always()
+        run: |
+          docker logs relay-app > relay-app.log 2>&1 || true
+          docker logs relay-mock > relay-mock.log 2>&1 || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: deployment-logs
+          path: '*.log'
+          retention-days: 7
+      - name: Clean up ephemeral deployment
+        if: always()
+        run: docker rm -f relay-app relay-mock || true
