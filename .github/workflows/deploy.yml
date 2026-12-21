@@ -1,4 +1,4 @@
-name: Relay Deploy
+name: Deploy
 run-name: Deploy ${{ inputs.environment }} / ${{ inputs.region }} from ${{ github.ref_name }}
 on:
   workflow_dispatch:

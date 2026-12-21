@@ -1,4 +1,4 @@
-name: Relay CI/CD
+name: CI/CD
 on:
   push:
     branches: [develop, main, 'feature/**', 'fix/**']
