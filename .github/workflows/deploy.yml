@@ -1,0 +1,85 @@
+name: Deploy
+run-name: Deploy ${{ inputs.environment }} / ${{ inputs.region }} from ${{ github.ref_name }}
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Target environment (select matching branch)
+        type: choice
+        options: [development, production]
+        default: development
+        required: true
+      region:
+        description: Simulated deployment region
+        type: choice
+        options: [us-east-1, us-west-2, eu-west-1]
+        default: us-east-1
+        required: true
+permissions:
+  contents: read
+  actions: read
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    outputs:
+      run_id: ${{ steps.ci.outputs.run_id }}
+    steps:
+      - name: Validate environment and branch
+        env:
+          TARGET_ENV: ${{ inputs.environment }}
+        run: |
+          case "$TARGET_ENV:$GITHUB_REF_NAME" in
+            development:develop|production:main) ;;
+            *) echo 'Select develop for development or main for production'; exit 1 ;;
+          esac
+      - name: Find successful CI build for this exact commit
+        id: ci
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run_id=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs" -f head_sha="$GITHUB_SHA" -f branch="$GITHUB_REF_NAME" -f status=success -f per_page=100 --jq '[.workflow_runs[] | select(.event == "push" or .event == "workflow_dispatch")][0].id // empty')
+          if [ -z "$run_id" ]; then
+            echo "No successful CI/CD build for this exact commit. Run CI/CD first."
+            exit 1
+          fi
+          echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
+  deploy:
+    needs: validate
+    runs-on: ubuntu-latest
+    name: Deploy ${{ inputs.environment }} (${{ inputs.region }})
+    environment: ${{ inputs.environment }}
+    env:
+      DEPLOY_REGION: ${{ inputs.region }}
+    concurrency:
+      group: deploy-${{ inputs.environment }}-${{ inputs.region }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: relay-image
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.validate.outputs.run_id }}
+      - name: Load tested image
+        run: gunzip -c relay-image.tar.gz | docker load
+      - name: Deploy to isolated runner sandbox
+        run: |
+          echo "Simulated region: $DEPLOY_REGION" >> "$GITHUB_STEP_SUMMARY"
+          docker run -d --name relay-mock --network host relay:${{ github.sha }} uvicorn mock_service:app --host 127.0.0.1 --port 8001
+          docker run -d --name relay-app --network host relay:${{ github.sha }}
+      - name: Verify end-to-end delivery
+        run: python scripts/smoke_test.py
+      - name: Collect service logs
+        if: always()
+        run: |
+          docker logs relay-app > relay-app.log 2>&1 || true
+          docker logs relay-mock > relay-mock.log 2>&1 || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: deployment-logs
+          path: '*.log'
+          retention-days: 7
+      - name: Clean up ephemeral deployment
+        if: always()
+        run: docker rm -f relay-app relay-mock || true

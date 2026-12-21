@@ -1,38 +1,16 @@
-name: Relay CI/CD and Deploy
+name: CI/CD
 on:
-  workflow_dispatch:
-    inputs:
-      environment:
-        description: Target environment (select matching branch)
-        type: choice
-        options: [development, production]
-        default: development
-        required: true
-      region:
-        description: Simulated deployment region
-        type: choice
-        options: [us-east-1, us-west-2, eu-west-1]
-        default: us-east-1
-        required: true
   push:
     branches: [develop, main, 'feature/**', 'fix/**']
   pull_request:
     branches: [develop, main]
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - name: Validate deployment selection
-        if: github.event_name == 'workflow_dispatch'
-        env:
-          TARGET_ENV: ${{ inputs.environment }}
-        run: |
-          case "$TARGET_ENV:$GITHUB_REF_NAME" in
-            development:develop|production:main) ;;
-            *) echo 'Select develop for development or main for production'; exit 1 ;;
-          esac
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
@@ -51,42 +29,3 @@ jobs:
           name: relay-image
           path: relay-image.tar.gz
           retention-days: 7
-  deploy:
-    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main')
-    needs: build
-    runs-on: ubuntu-latest
-    name: Deploy ${{ github.ref_name }} (${{ inputs.region || 'us-east-1' }})
-    environment: ${{ github.ref == 'refs/heads/main' && 'production' || 'development' }}
-    env:
-      DEPLOY_REGION: ${{ inputs.region || 'us-east-1' }}
-    concurrency:
-      group: deploy-${{ github.ref_name }}
-      cancel-in-progress: false
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: relay-image
-      - name: Load tested image
-        run: gunzip -c relay-image.tar.gz | docker load
-      - name: Deploy to isolated runner sandbox
-        run: |
-          echo "Simulated region: $DEPLOY_REGION" >> "$GITHUB_STEP_SUMMARY"
-          docker run -d --name relay-mock --network host relay:${{ github.sha }} uvicorn mock_service:app --host 127.0.0.1 --port 8001
-          docker run -d --name relay-app --network host relay:${{ github.sha }}
-      - name: Verify end-to-end delivery
-        run: python scripts/smoke_test.py
-      - name: Collect service logs
-        if: always()
-        run: |
-          docker logs relay-app > relay-app.log 2>&1 || true
-          docker logs relay-mock > relay-mock.log 2>&1 || true
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: deployment-logs
-          path: '*.log'
-          retention-days: 7
-      - name: Clean up ephemeral deployment
-        if: always()
-        run: docker rm -f relay-app relay-mock || true
